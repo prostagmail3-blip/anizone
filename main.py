@@ -10,6 +10,13 @@ Muhit o'zgaruvchilari (Render -> Environment):
     DATABASE_URL  — Neon Postgres ulanish manzili
     AI_API_KEY    — (ixtiyoriy) AI xizmati kaliti
     PORT          — Render o'zi beradi (/health uchun)
+
+Bu versiyada tuzatilganlar:
+    * Qism raqamlari DB qulfi ostida atomar beriladi — takrorlanmaydi.
+    * Har bir foydalanuvchi update'lari ketma-ket bajariladi (FSM chalkashmaydi).
+    * Har bir qo'shilgan qism VIDEOSIGA REPLY qilib aniq raqam aytiladi.
+    * Reply'lar tartibli navbat bilan yuboriladi — handler Telegram'ni kutmaydi.
+    * DB reconnect "bo'roni" va flood (429) xatolari tuzatildi.
 """
 
 import asyncio
@@ -34,12 +41,13 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import BaseFilter, Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -48,6 +56,14 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
+
+# .env faylidan o'qish (ixtiyoriy: python-dotenv o'rnatilgan bo'lsa ishlaydi)
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
 
 # ======================================================================
 # 1. CONFIG
@@ -70,6 +86,9 @@ SPAM_WINDOW = 5
 SPAM_MUTE_SECONDS = 20
 BROADCAST_RATE = 25           # sekundiga xabar soni
 TRACE_MOE_URL = "https://api.trace.moe/search"
+
+USER_CACHE_TTL = 15.0         # middleware foydalanuvchini keshlash (sekund)
+ADMIN_CACHE_TTL = 60.0        # admin huquqini keshlash (sekund)
 
 VIP_PLANS: Dict[str, Dict[str, Any]] = {
     "3_month": {"days": 90, "price_key": "price_3_month", "default": 50000,
@@ -128,7 +147,6 @@ def split_text(text: str, limit: int = 3800) -> List[str]:
     if current:
         parts.append(current)
     return parts or [""]
-
 
 # ======================================================================
 # 2. TEXTS (uz / ru)
@@ -242,7 +260,7 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "vip_check_wrong": "❗ Iltimos, chekni rasm ko'rinishida yuboring.",
         "vip_check_sent": "✅ Chek adminga yuborildi. Tasdiqlanishini kuting.",
         "vip_pending": "⏳ Sizning oldingi to'lovingiz hali ko'rib chiqilmoqda.",
-        "vip_approved": "🎉 To'lovingiz tasdiqlandi! VIP faollashtirildi.\n⏳ Tugash sanasi: <b>{date}</b>",
+        "vip_approved": "🎉 To'lov tasdiqlandi! VIP faollashtirildi.\n⏳ Tugash sanasi: <b>{date}</b>",
         "vip_rejected": "❌ To'lovingiz rad etildi. Savollar bo'lsa, qo'llab-quvvatlashga yozing.",
         "vip_expired": "⌛️ VIP muddatingiz tugadi. Yangilash uchun «💎 VIP» bo'limiga o'ting.",
         # --- AI ---
@@ -456,7 +474,6 @@ def fmt_date(dt: Optional[datetime]) -> str:
     local = dt.astimezone(timezone(timedelta(hours=5)))
     return local.strftime("%d.%m.%Y %H:%M")
 
-
 # ======================================================================
 # 3. DATABASE (Neon Postgres, asyncpg) — hamma so'rovlar parametrli
 # ======================================================================
@@ -557,9 +574,23 @@ CREATE INDEX IF NOT EXISTS idx_logs_created ON logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ai_memory_user ON ai_memory(user_id, id DESC);
 """
 
+# Ulanish uzilishini bildiruvchi xatolar (bitta joyda)
+DB_CONN_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
+    ConnectionError,
+    OSError,
+    asyncio.TimeoutError,
+)
+
 
 class Database:
-    """asyncpg ustiga o'ralgan qatlam. Ulanish uzilsa qayta ulanadi."""
+    """asyncpg ustiga o'ralgan qatlam.
+
+    Ulanish uzilsa FAQAT BITTA marta qayta ulanadi: bir vaqtda kelgan
+    so'rovlar bir-birining pool'ini yopib yubormaydi ("reconnect bo'roni"
+    tuzatilgan).
+    """
 
     def __init__(self, dsn: str):
         self.dsn = dsn
@@ -574,28 +605,42 @@ class Database:
             self.pool = await asyncpg.create_pool(
                 self.dsn,
                 min_size=1,
-                max_size=5,
+                max_size=8,
                 command_timeout=30,
                 max_inactive_connection_lifetime=120,
             )
             log.info("Baza ulandi")
 
-    async def reconnect(self) -> None:
+    async def reconnect(self, broken_pool: Optional[asyncpg.Pool] = None) -> None:
+        """Buzilgan pool o'rniga yangisini ochadi.
+
+        ``broken_pool`` berilgan bo'lsa va u allaqachon almashtirilgan bo'lsa,
+        hech narsa qilinmaydi (parallel reconnect'larning oldini oladi).
+        """
         async with self._lock:
+            if broken_pool is not None and self.pool is not broken_pool:
+                return
             if self.pool is not None:
                 try:
                     await self.pool.close()
                 except Exception:  # noqa: BLE001
                     pass
                 self.pool = None
-        for attempt in range(1, 6):
-            try:
-                await self.connect()
-                return
-            except Exception as exc:  # noqa: BLE001
-                log.error("Bazaga qayta ulanish %s/5 xato: %s", attempt, exc)
-                await asyncio.sleep(min(2 * attempt, 10))
-        raise ConnectionError("Bazaga ulanib bo'lmadi")
+            for attempt in range(1, 6):
+                try:
+                    self.pool = await asyncpg.create_pool(
+                        self.dsn,
+                        min_size=1,
+                        max_size=8,
+                        command_timeout=30,
+                        max_inactive_connection_lifetime=120,
+                    )
+                    log.info("Baza qayta ulandi")
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    log.error("Bazaga qayta ulanish %s/5 xato: %s", attempt, exc)
+                    await asyncio.sleep(min(2 * attempt, 10))
+            raise ConnectionError("Bazaga ulanib bo'lmadi")
 
     async def close(self) -> None:
         if self.pool is not None:
@@ -603,20 +648,21 @@ class Database:
             self.pool = None
 
     async def _run(self, method: str, query: str, *args: Any) -> Any:
-        """So'rovni bajarish; ulanish xatosida bir marta qayta urinish."""
+        """So'rovni bajarish; ulanish xatosida qayta ulanish va qayta urinish."""
         last_exc: Optional[Exception] = None
-        for attempt in range(2):
+        for attempt in range(3):
+            pool = self.pool
             try:
-                if self.pool is None:
-                    await self.connect()
-                assert self.pool is not None
-                async with self.pool.acquire() as conn:
+                if pool is None:
+                    await self.reconnect()
+                    pool = self.pool
+                assert pool is not None
+                async with pool.acquire() as conn:
                     return await getattr(conn, method)(query, *args)
-            except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError,
-                    ConnectionError, OSError, asyncio.TimeoutError) as exc:
+            except DB_CONN_ERRORS as exc:
                 last_exc = exc
-                log.warning("Baza ulanish xatosi (%s): %s", attempt + 1, exc)
-                await self.reconnect()
+                log.warning("Baza ulanish xatosi (%s/3): %s", attempt + 1, exc)
+                await self.reconnect(broken_pool=pool)
         raise last_exc or RuntimeError("DB xato")
 
     async def fetch(self, query: str, *args: Any) -> List[asyncpg.Record]:
@@ -871,6 +917,43 @@ class Database:
             "INSERT INTO episodes(anime_id, number, file_id, anime_name, is_vip) "
             "VALUES($1,$2,$3,$4,$5)", anime_id, number, file_id, anime_name, is_vip)
 
+    async def add_episode_auto(self, anime_id: int, file_id: str,
+                               anime_name: str, is_vip: bool) -> int:
+        """Qismni ATOMAR qo'shadi va aniq berilgan raqamni qaytaradi.
+
+        ``animes`` qatori ``FOR UPDATE`` bilan qulflanadi — bir vaqtda kelgan
+        bir nechta video hech qachon bir xil raqam olmaydi.
+        """
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            pool = self.pool
+            try:
+                if pool is None:
+                    await self.reconnect()
+                    pool = self.pool
+                assert pool is not None
+                async with pool.acquire() as conn:
+                    async with conn.transaction():
+                        exists = await conn.fetchval(
+                            "SELECT 1 FROM animes WHERE id=$1 FOR UPDATE", anime_id)
+                        if not exists:
+                            raise LookupError(f"anime {anime_id} topilmadi")
+                        number = await conn.fetchval(
+                            "SELECT COALESCE(MAX(number), 0) + 1 FROM episodes "
+                            "WHERE anime_id=$1", anime_id)
+                        await conn.execute(
+                            "INSERT INTO episodes(anime_id, number, file_id, anime_name, is_vip) "
+                            "VALUES($1,$2,$3,$4,$5)",
+                            anime_id, number, file_id, anime_name, is_vip)
+                        return int(number)
+            except LookupError:
+                raise
+            except DB_CONN_ERRORS as exc:
+                last_exc = exc
+                log.warning("Qism raqamlashda ulanish xatosi (%s/3): %s", attempt + 1, exc)
+                await self.reconnect(broken_pool=pool)
+        raise last_exc or RuntimeError("DB xato")
+
     async def get_episode(self, anime_id: int, number: int) -> Optional[asyncpg.Record]:
         return await self.fetchrow(
             "SELECT * FROM episodes WHERE anime_id=$1 AND number=$2", anime_id, number)
@@ -975,24 +1058,61 @@ class Database:
 
 db = Database(DATABASE_URL)
 
+# ======================================================================
+# 4. UTILS: keshlar, rollar, yuborish yordamchilari, obuna, spam
+# ======================================================================
 
-# ======================================================================
-# 4. UTILS: rollar, xabar yuborish yordamchilari, obuna tekshiruvi, spam
-# ======================================================================
+# ---- kichik keshlar (har update'da DB'ga urinmaslik uchun) ----
+_user_cache: Dict[int, Tuple[float, asyncpg.Record]] = {}
+_admin_cache: Dict[int, Tuple[float, bool]] = {}
+_user_locks: Dict[int, asyncio.Lock] = {}
+_bg_tasks: set = set()
+
+
+def spawn(coro: Awaitable[Any]) -> None:
+    """Fon vazifasini ishga tushirish (task GC bo'lib ketmasligi uchun)."""
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+def user_lock(user_id: int) -> asyncio.Lock:
+    """Foydalanuvchi update'larini ketma-ket bajarish uchun lock."""
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
+def invalidate_user(user_id: int) -> None:
+    """Foydalanuvchi keshi eskirganda chaqiriladi (ban, til, VIP va h.k.)."""
+    _user_cache.pop(user_id, None)
+
+
+def invalidate_admin(user_id: int) -> None:
+    _admin_cache.pop(user_id, None)
+
 
 def is_owner(user_id: int) -> bool:
     return bool(OWNER_ID) and user_id == OWNER_ID
 
 
 async def is_admin(user_id: int) -> bool:
-    """Admin yoki owner ekanini HAR SAFAR tekshiradi."""
+    """Admin yoki owner ekanini tekshiradi (natija qisqa muddat keshlanadi)."""
     if is_owner(user_id):
         return True
+    now = time.monotonic()
+    cached = _admin_cache.get(user_id)
+    if cached and now - cached[0] < ADMIN_CACHE_TTL:
+        return cached[1]
     try:
-        return await db.is_admin_db(user_id)
+        value = await db.is_admin_db(user_id)
     except Exception as exc:  # noqa: BLE001
         log.error("is_admin xato: %s", exc)
-        return False
+        value = False
+    _admin_cache[user_id] = (now, value)
+    return value
 
 
 def user_link(user_id: int, username: Optional[str], name: str = "") -> str:
@@ -1026,17 +1146,24 @@ async def smart_send(event: Any, text: str, reply_markup: Any = None) -> Optiona
         if msg is None:
             return None
         try:
-            if msg.photo or msg.video or msg.document:
-                raise TelegramBadRequest(method=None, message="media message")  # type: ignore[arg-type]
-            return await msg.edit_text(text, reply_markup=reply_markup)  # type: ignore[return-value]
+            await msg.edit_text(text, reply_markup=reply_markup)
+            return msg  # type: ignore[return-value]
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc):
                 return msg  # type: ignore[return-value]
+            # Media xabar yoki tahrirlab bo'lmaydigan holat
             await safe_delete(msg)  # type: ignore[arg-type]
-            return await msg.answer(text, reply_markup=reply_markup)
+            try:
+                return await msg.answer(text, reply_markup=reply_markup)
+            except TelegramRetryAfter as retry:
+                await asyncio.sleep(retry.retry_after + 1)
+                return await msg.answer(text, reply_markup=reply_markup)
         except Exception as exc:  # noqa: BLE001
             log.warning("smart_send xato: %s", exc)
-            return await msg.answer(text, reply_markup=reply_markup)
+            try:
+                return await msg.answer(text, reply_markup=reply_markup)
+            except Exception:  # noqa: BLE001
+                return None
     if isinstance(event, Message):
         return await event.answer(text, reply_markup=reply_markup)
     return None
@@ -1049,21 +1176,96 @@ async def answer_cb(cb: CallbackQuery, text: str = "", alert: bool = False) -> N
         pass
 
 
+async def safe_reply(message: Message, text: str, reply_markup: Any = None) -> Optional[Message]:
+    """Xabarga REPLY qilib yuboradi; Telegram 429 bo'lsa qayta urinadi."""
+    for _ in range(3):
+        try:
+            return await message.reply(text, reply_markup=reply_markup)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(exc.retry_after + 1)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Reply yuborib bo'lmadi: %s", exc)
+            break
+    return None
+
+
+class ReplyQueue:
+    """Har bir chat uchun ketma-ket, TARTIBLI reply yuboradi.
+
+    Handler Telegram javobini kutmaydi — navbatga qo'yib darhol qaytadi.
+    Shu tufayli keyingi video kechiktirmasdan qabul qilinadi, reply'lar esa
+    baribir to'g'ri tartibda va to'g'ri raqam bilan boradi.
+    """
+
+    def __init__(self, min_interval: float = 0.25) -> None:
+        self.min_interval = min_interval
+        self._queues: Dict[int, asyncio.Queue] = {}
+        self._tasks: Dict[int, asyncio.Task] = {}
+
+    def _queue(self, chat_id: int) -> asyncio.Queue:
+        q = self._queues.get(chat_id)
+        if q is None:
+            q = asyncio.Queue()
+            self._queues[chat_id] = q
+            self._tasks[chat_id] = asyncio.create_task(self._worker(chat_id, q))
+        return q
+
+    async def send(self, bot: Bot, chat_id: int, reply_to: int,
+                   text: str, markup: Any = None) -> None:
+        """Navbatga qo'yadi va DARHOL qaytadi (Telegram'ni kutmaydi)."""
+        await self._queue(chat_id).put((bot, reply_to, text, markup))
+
+    async def _worker(self, chat_id: int, q: asyncio.Queue) -> None:
+        while True:
+            bot, reply_to, text, markup = await q.get()
+            try:
+                for _ in range(4):
+                    try:
+                        await bot.send_message(
+                            chat_id, text,
+                            reply_to_message_id=reply_to,
+                            reply_markup=markup,
+                        )
+                        break
+                    except TelegramRetryAfter as exc:
+                        await asyncio.sleep(exc.retry_after + 1)
+                    except Exception as exc:  # noqa: BLE001
+                        log.error("Reply yuborib bo'lmadi (chat %s): %s", chat_id, exc)
+                        break
+            finally:
+                q.task_done()
+                await asyncio.sleep(self.min_interval)
+
+
+reply_queue = ReplyQueue()
+
+
 async def send_media_safe(bot: Bot, chat_id: int, file_id: str, caption: str,
                           protect: bool = True, reply_markup: Any = None) -> bool:
-    """Videoni yuboradi; video bo'lmasa hujjat sifatida urinadi. protect_content=True."""
-    try:
-        await bot.send_video(chat_id, file_id, caption=caption,
-                             protect_content=protect, reply_markup=reply_markup)
+    """Videoni yuboradi; video bo'lmasa hujjat sifatida urinadi. Flood'da retry."""
+
+    async def _attempt(kind: str) -> bool:
+        for _ in range(3):
+            try:
+                if kind == "video":
+                    await bot.send_video(chat_id, file_id, caption=caption,
+                                         protect_content=protect, reply_markup=reply_markup)
+                else:
+                    await bot.send_document(chat_id, file_id, caption=caption,
+                                            protect_content=protect, reply_markup=reply_markup)
+                return True
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramBadRequest:
+                return False
+            except Exception as exc:  # noqa: BLE001
+                log.error("Media yuborib bo'lmadi: %s", exc)
+                return False
+        return False
+
+    if await _attempt("video"):
         return True
-    except TelegramBadRequest:
-        try:
-            await bot.send_document(chat_id, file_id, caption=caption,
-                                    protect_content=protect, reply_markup=reply_markup)
-            return True
-        except Exception as exc:  # noqa: BLE001
-            log.error("Media yuborib bo'lmadi: %s", exc)
-            return False
+    return await _attempt("document")
 
 
 # ---------------- spam himoyasi ----------------
@@ -1133,6 +1335,10 @@ def drop_sub_cache(user_id: int) -> None:
     _sub_cache.pop(user_id, None)
 
 
+def drop_all_sub_cache() -> None:
+    _sub_cache.clear()
+
+
 # ---------------- trace.moe ----------------
 async def trace_moe_lookup(image_bytes: bytes) -> Optional[Dict[str, Any]]:
     """Skrinshot bo'yicha anime aniqlash. Natija: {titles: [...], similarity: float}."""
@@ -1173,9 +1379,6 @@ async def trace_moe_lookup(image_bytes: bytes) -> Optional[Dict[str, Any]]:
 
 # ---------------- AI (almashtirish oson) ----------------
 # AI xizmatini almashtirish uchun faqat ask_ai() funksiyasini o'zgartiring.
-# Hozir OpenAI-mos (chat/completions) API bilan ishlaydi:
-#   AI_API_URL  (standart: https://api.openai.com/v1/chat/completions)
-#   AI_MODEL    (standart: gpt-4o-mini)
 AI_API_URL = os.getenv("AI_API_URL", "https://api.openai.com/v1/chat/completions")
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
 AI_FREE_DAILY = int(os.getenv("AI_FREE_DAILY", "10"))
@@ -1206,7 +1409,6 @@ async def ask_ai(messages: List[Dict[str, str]]) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001
         log.error("AI xato: %s", exc)
         return None
-
 
 # ======================================================================
 # 5. KEYBOARDS
@@ -1497,8 +1699,26 @@ class OwnerSt(StatesGroup):
 
 
 # ======================================================================
-# 7. MIDDLEWARE: foydalanuvchi, ban, spam, til, majburiy obuna
+# 7. MIDDLEWARE: ketma-ketlik, ban, spam, til, majburiy obuna
 # ======================================================================
+
+class UserLockMiddleware(BaseMiddleware):
+    """Bitta foydalanuvchining update'larini navbat bilan bajaradi.
+
+    aiogram update'larni parallel task qilib ishga tushiradi. Bu middleware
+    tufayli bitta foydalanuvchining xabarlari (masalan, ketma-ket yuborilgan
+    videolar) tartib bilan, bittadan bajariladi — FSM holati va qism raqamlari
+    hech qachon chalkashmaydi.
+    """
+
+    async def __call__(self, handler: Callable[[Any, Dict[str, Any]], Awaitable[Any]],
+                       event: Any, data: Dict[str, Any]) -> Any:
+        tg_user = data.get("event_from_user")
+        if tg_user is None or tg_user.is_bot:
+            return await handler(event, data)
+        async with user_lock(tg_user.id):
+            return await handler(event, data)
+
 
 class GateMiddleware(BaseMiddleware):
     """Har bir xabar va callback uchun: foydalanuvchini yozish, ban, spam,
@@ -1533,14 +1753,21 @@ class GateMiddleware(BaseMiddleware):
                     await answer_cb(event)
                 return None
 
-        try:
-            await db.upsert_user(uid, tg_user.username, tg_user.full_name)
-            user = await db.get_user(uid)
-        except Exception as exc:  # noqa: BLE001
-            log.error("Middleware baza xatosi: %s", exc)
-            return None
+        # Foydalanuvchini keshdan olish yoki DB'dan yuklash
+        now = time.monotonic()
+        cached = _user_cache.get(uid)
+        user: Optional[asyncpg.Record] = (
+            cached[1] if cached and now - cached[0] < USER_CACHE_TTL else None)
         if user is None:
-            return None
+            try:
+                await db.upsert_user(uid, tg_user.username, tg_user.full_name)
+                user = await db.get_user(uid)
+            except Exception as exc:  # noqa: BLE001
+                log.error("Middleware baza xatosi: %s", exc)
+                return None
+            if user is None:
+                return None
+            _user_cache[uid] = (now, user)
 
         lang = user["lang"] or "uz"
         data["user"] = user
@@ -1582,7 +1809,6 @@ class GateMiddleware(BaseMiddleware):
                     await event.answer()
         except Exception as exc:  # noqa: BLE001
             log.warning("Middleware notify xato: %s", exc)
-
 
 # ======================================================================
 # 8. FOYDALANUVCHI HANDLERLARI
@@ -1636,6 +1862,7 @@ async def cb_language(cb: CallbackQuery, state: FSMContext) -> None:
         return
     mode, new_lang = parts[1], parts[2]
     await db.set_lang(cb.from_user.id, new_lang)
+    invalidate_user(cb.from_user.id)
     user = await db.get_user(cb.from_user.id)
     await answer_cb(cb, t(new_lang, "lang_changed"))
     if user is None or cb.message is None:
@@ -1914,7 +2141,6 @@ async def msg_search_image(message: Message, state: FSMContext, user: asyncpg.Re
 async def msg_search_image_wrong(message: Message, lang: str) -> None:
     await message.answer(t(lang, "image_not_anime"))
 
-
 # ---------------- anime kartasi, qismlar ----------------
 async def show_anime(event: Any, anime: asyncpg.Record, user: asyncpg.Record, lang: str) -> None:
     await db.inc_views(anime["id"])
@@ -2116,11 +2342,13 @@ async def cb_settings(cb: CallbackQuery, state: FSMContext, user: asyncpg.Record
         await smart_send(cb, t(lang, "choose_lang"), lang_kb("chg"))
     elif action == "memory":
         await db.set_ai_memory(uid, not user["ai_memory"])
+        invalidate_user(uid)
         fresh = await db.get_user(uid)
         await smart_send(cb, t(lang, "settings_title"), settings_kb(lang, fresh))  # type: ignore[arg-type]
     elif action == "menu":
         new_mode = "reply" if user["menu_mode"] == "inline" else "inline"
         await db.set_menu_mode(uid, new_mode)
+        invalidate_user(uid)
         fresh = await db.get_user(uid)
         await smart_send(cb, t(lang, "settings_title"), settings_kb(lang, fresh))  # type: ignore[arg-type]
         if cb.message:
@@ -2138,22 +2366,18 @@ async def msg_nick(message: Message, state: FSMContext, user: asyncpg.Record, la
         await message.answer(t(lang, "bad_nick"))
         return
     await db.set_nick(user["user_id"], nick)
+    invalidate_user(user["user_id"])
     await state.clear()
     fresh = await db.get_user(user["user_id"])
     await message.answer(t(lang, "nick_saved", nick=esc(nick)))
     await message.answer(t(lang, "settings_title"), reply_markup=settings_kb(lang, fresh))  # type: ignore[arg-type]
 
-
 # ======================================================================
 # 9. ADMIN PANELI (/admin) — Anime va Xabar Yuborish
 # ======================================================================
 
-from aiogram.filters import BaseFilter  # noqa: E402
-from aiogram.types import ErrorEvent  # noqa: E402
-
-
 class IsAdminFilter(BaseFilter):
-    """Admin/owner huquqi HAR SO'ROVDA bazadan tekshiriladi."""
+    """Admin/owner huquqi HAR SO'ROVDA tekshiriladi (qisqa kesh bilan)."""
     async def __call__(self, event: Any) -> bool:
         user = getattr(event, "from_user", None)
         return bool(user) and await is_admin(user.id)
@@ -2169,7 +2393,6 @@ admin_router = Router(name="admin")
 admin_router.message.filter(F.chat.type == "private", IsAdminFilter())
 admin_router.callback_query.filter(IsAdminFilter())
 
-_episode_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 _broadcast_running = False
 
 
@@ -2367,8 +2590,12 @@ async def cb_episode_mode(cb: CallbackQuery, state: FSMContext) -> None:
     else:
         nxt = await db.next_episode_number(data["anime_id"])
         await state.set_state(EpisodeSt.video)
-        await smart_send(cb, f"Videolarni birin-ketin yuboring. Keyingi qism: <b>{nxt}</b>.\n"
-                             "Tugatish uchun tugmani bosing yoki /done yozing.", done_kb())
+        await smart_send(
+            cb,
+            f"Videolarni birin-ketin yuboring. Birinchi qism: <b>{nxt}</b>.\n"
+            "Har bir video ostida aniq raqam bilan javob beraman.\n"
+            "Tugatish uchun tugmani bosing yoki /done yozing.",
+            done_kb())
 
 
 @admin_router.message(EpisodeSt.number, F.text)
@@ -2386,35 +2613,77 @@ async def msg_episode_number(message: Message, state: FSMContext) -> None:
     await message.answer(f"🎞 {raw}-qism videosini yuboring:", reply_markup=done_kb())
 
 
+@admin_router.message(EpisodeSt.number, F.video | F.document)
+async def msg_episode_number_video(message: Message) -> None:
+    await safe_reply(message, "❗ Avval qism raqamini yozing, keyin videoni yuboring.")
+
+
 @admin_router.message(EpisodeSt.video, F.video | F.document)
 async def msg_episode_video(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
+    anime_id = data.get("anime_id")
+    if not anime_id:
+        await state.clear()
+        await safe_reply(message, "❗ Jarayon eskirgan. «💎 Qism Qo'shish» ni qaytadan boshlang.")
+        return
+
     file_id = message.video.file_id if message.video else message.document.file_id  # type: ignore[union-attr]
-    anime_id = data["anime_id"]
-    uid = message.from_user.id  # type: ignore[union-attr]
-    async with _episode_locks[uid]:
-        try:
-            if data.get("num_mode") == "auto":
-                number = await db.next_episode_number(anime_id)
-            else:
-                number = int(data["number"])
-                if await db.episode_exists(anime_id, number):
-                    await message.answer(f"❗ {number}-qism allaqachon bor.")
-                    return
-            await db.add_episode(anime_id, number, file_id, data.get("anime_name", ""), bool(data.get("is_vip")))
-        except asyncpg.UniqueViolationError:
-            await message.answer("❗ Bu raqam band bo'lib qoldi.")
-            return
-    await db.add_log(uid, "episode_add", f"anime={anime_id} ep={number}")
-    await message.answer(f"✅ {number}-qism qo'shildi")
-    if data.get("num_mode") == "manual":
+    anime_name = data.get("anime_name") or ""
+    is_vip = bool(data.get("is_vip"))
+    num_mode = data.get("num_mode")
+
+    try:
+        if num_mode == "auto":
+            # Raqamni DB o'zi ATOMAR beradi (takrorlanmaydi).
+            number = await db.add_episode_auto(anime_id, file_id, anime_name, is_vip)
+        else:
+            number = int(data.get("number") or 0)
+            if number <= 0:
+                await state.clear()
+                await safe_reply(message, "❗ Qism raqami topilmadi. Qaytadan boshlang.")
+                return
+            if await db.episode_exists(anime_id, number):
+                await safe_reply(message, f"❗ <b>{number}-qism</b> allaqachon bor. Boshqa raqamli video yuboring.")
+                return
+            await db.add_episode(anime_id, number, file_id, anime_name, is_vip)
+    except asyncpg.UniqueViolationError:
+        await safe_reply(message, "❗ Bu raqam band bo'lib qoldi. Videoni yana bir marta yuboring.")
+        return
+    except asyncpg.ForeignKeyViolationError:
+        await state.clear()
+        await safe_reply(message, "❗ Anime bazadan o'chirilgan. Qaytadan boshlang.")
+        return
+    except LookupError:
+        await state.clear()
+        await safe_reply(message, "❗ Anime topilmadi. Qaytadan boshlang.")
+        return
+    except Exception as exc:  # noqa: BLE001
+        log.exception("Qism qo'shishda xato: %s", exc)
+        await safe_reply(message, "⚠️ Qism qo'shilmadi. Videoni qayta yuboring.")
+        return
+
+    # Log yozishni kutmaymiz — bu qism qabul qilish tezligini oshiradi.
+    spawn(db.add_log(message.from_user.id, "episode_add",  # type: ignore[union-attr]
+                     f"anime={anime_id} ep={number}"))
+
+    if num_mode == "auto":
+        await reply_queue.send(
+            message.bot, message.chat.id, message.message_id,
+            f"✅ <b>{number}-qism</b> qo'shildi.\n\n"
+            f"📥 Keyingi qismni yuboring — u <b>{number + 1}-qism</b> bo'ladi.",
+            done_kb())
+    else:
         await state.set_state(EpisodeSt.number)
-        await message.answer("Keyingi qism raqamini yozing (tugatish: /done):", reply_markup=done_kb())
+        await reply_queue.send(
+            message.bot, message.chat.id, message.message_id,
+            f"✅ <b>{number}-qism</b> qo'shildi.\n\n"
+            f"➡️ Keyingi qism raqamini kiriting:",
+            done_kb())
 
 
 @admin_router.message(EpisodeSt.video)
 async def msg_episode_video_wrong(message: Message) -> None:
-    await message.answer("❗ Iltimos, video yuboring (yoki /done).")
+    await safe_reply(message, "❗ Iltimos, video yuboring (yoki /done).")
 
 
 @admin_router.callback_query(F.data == "ea_done")
@@ -2429,7 +2698,6 @@ async def cb_episode_done(cb: CallbackQuery, state: FSMContext) -> None:
 async def cmd_done(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("✅ Tugadi.", reply_markup=admin_anime_kb())
-
 
 # ---------------- admin uchun anime topish (ID yoki nom) ----------------
 async def resolve_anime(message: Message, text: str, flow: str) -> Optional[asyncpg.Record]:
@@ -2900,7 +3168,6 @@ async def run_broadcast(bot: Bot, admin_id: int, from_chat: int, msg_id: int) ->
     except Exception:  # noqa: BLE001
         pass
 
-
 # ======================================================================
 # 10. OWNER PANELI
 # ======================================================================
@@ -2996,10 +3263,6 @@ async def cb_channels(cb: CallbackQuery, state: FSMContext) -> None:
             drop_all_sub_cache()
             await db.add_log(cb.from_user.id, "channel_remove", f"chat={row['chat_id']} kind={row['kind']}")
         await smart_send(cb, "🗑 Kanal olib tashlandi.", await channels_menu_kb())
-
-
-def drop_all_sub_cache() -> None:
-    _sub_cache.clear()
 
 
 @owner_router.message(ChannelSt.add)
@@ -3178,6 +3441,7 @@ async def msg_vip_give_days(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     target = data["target"]
     until = await db.grant_vip(target, int(raw))
+    invalidate_user(target)
     await db.add_log(message.from_user.id, "vip_give", f"user={target} days={raw}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"✅ VIP berildi. Tugash sanasi: {fmt_date(until)}")
@@ -3194,6 +3458,7 @@ async def msg_vip_revoke(message: Message, state: FSMContext) -> None:
     if not user:
         return
     await db.revoke_vip(user["user_id"])
+    invalidate_user(user["user_id"])
     await db.add_log(message.from_user.id, "vip_revoke", f"user={user['user_id']}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"✅ {user['user_id']} dan VIP olib tashlandi.")
@@ -3205,6 +3470,7 @@ async def msg_admin_add(message: Message, state: FSMContext) -> None:
     if not user:
         return
     await db.add_admin(user["user_id"])
+    invalidate_admin(user["user_id"])
     await db.add_log(message.from_user.id, "admin_add", f"user={user['user_id']}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"✅ {user['user_id']} admin qilindi.")
@@ -3217,6 +3483,7 @@ async def msg_admin_remove(message: Message, state: FSMContext) -> None:
         await message.answer("❗ Admin ID sini raqam bilan yozing:")
         return
     await db.remove_admin(int(raw))
+    invalidate_admin(int(raw))
     await db.add_log(message.from_user.id, "admin_remove", f"user={raw}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"✅ {raw} adminlikdan olindi.")
@@ -3231,6 +3498,7 @@ async def msg_ban(message: Message, state: FSMContext) -> None:
         await message.answer("❗ Ownerni ban qilib bo'lmaydi.")
         return
     await db.set_banned(user["user_id"], True)
+    invalidate_user(user["user_id"])
     await db.add_log(message.from_user.id, "ban", f"user={user['user_id']}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"🚫 {user['user_id']} ban qilindi.")
@@ -3242,6 +3510,7 @@ async def msg_unban(message: Message, state: FSMContext) -> None:
     if not user:
         return
     await db.set_banned(user["user_id"], False)
+    invalidate_user(user["user_id"])
     await db.add_log(message.from_user.id, "unban", f"user={user['user_id']}")  # type: ignore[union-attr]
     await state.clear()
     await message.answer(f"♻️ {user['user_id']} bandan chiqarildi.")
@@ -3265,6 +3534,7 @@ async def cb_vip_decision(cb: CallbackQuery) -> None:
     if approve:
         days = VIP_PLANS.get(req["plan"], {"days": 30})["days"]
         until = await db.grant_vip(req["user_id"], days)
+        invalidate_user(req["user_id"])
         await db.add_log(cb.from_user.id, "vip_approve", f"req={req_id} user={req['user_id']} until={until:%Y-%m-%d}")
         note = f"✅ Tasdiqlandi ({fmt_date(until)} gacha)"
         user_text = t(lang, "vip_approved", date=fmt_date(until))
@@ -3282,16 +3552,18 @@ async def cb_vip_decision(cb: CallbackQuery) -> None:
         except Exception:  # noqa: BLE001
             pass
 
-
 # ======================================================================
 # 11. FON VAZIFALARI, /health, ISHGA TUSHIRISH
 # ======================================================================
 
 async def vip_expiry_loop(bot: Bot) -> None:
-    """Muddati tugagan VIP larni avtomatik o'chiradi va xabar beradi."""
+    """Muddati tugagan VIP larni avtomatik o'chiradi va xabar beradi.
+    Keshni ham vaqti-vaqti bilan tozalaydi."""
     while True:
         try:
-            for uid in await db.expired_vip_users():
+            expired = await db.expired_vip_users()
+            for uid in expired:
+                invalidate_user(uid)
                 lang = await get_lang(uid)
                 await db.add_log(None, "vip_expired", f"user={uid}")
                 try:
@@ -3299,6 +3571,14 @@ async def vip_expiry_loop(bot: Bot) -> None:
                 except Exception:  # noqa: BLE001
                     pass
             rate_limiter.cleanup()
+
+            now = time.monotonic()
+            for uid in [u for u, (ts, _) in list(_user_cache.items())
+                        if now - ts > USER_CACHE_TTL * 4]:
+                _user_cache.pop(uid, None)
+            for uid in [u for u, (ts, _) in list(_admin_cache.items())
+                        if now - ts > ADMIN_CACHE_TTL * 4]:
+                _admin_cache.pop(uid, None)
         except Exception as exc:  # noqa: BLE001
             log.error("VIP tekshiruv xatosi: %s", exc)
         await asyncio.sleep(300)
@@ -3320,13 +3600,17 @@ async def start_web_server() -> web.AppRunner:
 
 
 async def on_error(event: ErrorEvent) -> bool:
-    log.error("Handler xatosi: %s", event.exception, exc_info=event.exception)
+    exc = event.exception
+    if isinstance(exc, TelegramRetryAfter):
+        log.warning("Flood limit: retry_after=%s", exc.retry_after)
+        return True
+    log.error("Handler xatosi: %s", exc, exc_info=exc)
     update = event.update
     try:
         if update.callback_query:
             await update.callback_query.answer("⚠️ Xatolik / Ошибка", show_alert=True)
         elif update.message:
-            await update.message.answer("⚠️ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
+            await safe_reply(update.message, "⚠️ Xatolik yuz berdi. Keyinroq urinib ko'ring.")
     except Exception:  # noqa: BLE001
         pass
     return True
@@ -3352,8 +3636,14 @@ async def main() -> None:
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
+
+    # 1) ketma-ketlik (eng tashqi qatlam) — update'lar tartib bilan bajariladi
+    dp.message.outer_middleware(UserLockMiddleware())
+    dp.callback_query.outer_middleware(UserLockMiddleware())
+    # 2) foydalanuvchi/ban/spam/obuna
     dp.message.outer_middleware(GateMiddleware())
     dp.callback_query.outer_middleware(GateMiddleware())
+
     dp.include_router(admin_router)
     dp.include_router(owner_router)
     dp.include_router(user_router)
